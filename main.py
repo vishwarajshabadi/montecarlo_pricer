@@ -24,7 +24,9 @@ def main():
     print(f"  European Call : {euro_price:.4f}  (SE: {euro_se:.4f})")
     print(f"  Asian Call    : {asian_price:.4f}  (SE: {asian_se:.4f})")
     print(
-        f"  Sensitivities : Delta={delta:.4f} | Gamma={gamma:.5f} | Vega(1%)={vega / 100.0:.4f}"
+        f"  Sensitivities : Delta={delta.value:.4f} (SE: {delta.std_err:.4f})"
+        f" | Gamma={gamma.value:.5f} (SE: {gamma.std_err:.5f})"
+        f" | Vega(1%)={vega.value / 100.0:.4f} (SE: {vega.std_err / 100.0:.4f})"
     )
 
 

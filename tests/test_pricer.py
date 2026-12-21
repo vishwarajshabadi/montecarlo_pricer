@@ -80,9 +80,13 @@ def test_greeks_match_black_scholes():
     )
     vega = GreeksEngine(sim, option).vega(bump=0.01, n_paths=200_000, seed=42)
 
-    assert abs(delta - bs_delta) < 0.01
-    assert abs(gamma - bs_gamma) < 0.005
-    assert abs(vega - bs_vega) < 1.0
+    assert delta.std_err > 0 and delta.ci[0] < delta.value < delta.ci[1]
+    assert gamma.std_err > 0 and gamma.ci[0] < gamma.value < gamma.ci[1]
+    assert vega.std_err > 0 and vega.ci[0] < vega.value < vega.ci[1]
+
+    assert abs(delta.value - bs_delta) < 3.0 * delta.std_err + 1e-3
+    assert abs(gamma.value - bs_gamma) < 3.0 * gamma.std_err + 1e-3
+    assert abs(vega.value - bs_vega) < 3.0 * vega.std_err + 0.1
 
 
 @pytest.mark.parametrize("n_paths", [1, 3, 101])
