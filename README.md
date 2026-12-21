@@ -1,67 +1,55 @@
 # Monte Carlo Option Pricing & Greeks Engine
 
-A Python Monte Carlo pricing tool I built to learn stochastic simulation concepts (GBM path generation, variance reduction, numerical Greeks) and add a derivatives project alongside my backtester for internship applications.
+A Python Monte Carlo pricing tool I built to learn stochastic simulation concepts (GBM path generation, variance reduction, numerical Greeks, and convergence validation) alongside my backtester project.
 
 ## Why Monte Carlo
 
-Formulas like Black-Scholes work well for standard European options because there is a known mathematical equation for the final price. But for options that depend on the entire path—like Asian options, which depend on the average stock price over time—there is no simple formula.
+Formulas like Black-Scholes work well for standard European options because there is a closed-form equation for the price. For path-dependent options like arithmetic Asian options, which depend on the average stock price across monitoring dates, there is no simple closed-form formula.
 
-To price them, you have to simulate thousands of possible price paths and average the outcomes. I built this project to understand how to simulate stock paths correctly without bias, how to speed up convergence using variance reduction, and how to compute risk sensitivities (Greeks) without random noise messing up the results.
+To price them, you simulate many price paths under the risk-neutral measure and average the discounted payoffs. I built this project to practice simulating GBM paths without discretization bias, reducing variance with antithetic sampling, estimating numerical Greeks with standard errors, and checking the results against Black-Scholes.
 
 ## Architecture
 
-The engine separates generating stock paths from calculating payoffs and computing Greeks:
+The engine separates path generation from payoffs, pricing, and Greeks:
 
-For each run:
-
-1. `GBMSimulator.simulate(n_paths)` → generates a 2D matrix of stock prices over time using exact log-returns.
-2. `Option.payoff(paths)` → takes the price matrix and calculates the payoff for each path.
-3. `MonteCarloPricer.price(...)` → discounts the payoffs back to today at rate $r$, calculates the average price, and finds the standard error.
-4. `GreeksEngine.delta_gamma(...)` → scales the already simulated paths up and down by $(S_0 \pm \epsilon) / S_0$ to get Delta and Gamma without generating new random numbers.
-5. `GreeksEngine.vega(...)` → runs bumped volatility runs using the exact same random seed (Common Random Numbers) to isolate the volatility effect.
-
-**Invariant:** In step 4, the Delta and Gamma calculations reuse the exact same Brownian paths ($Z$ stays identical). This removes simulation noise from the calculation.
+1. `GBMSimulator` generates batches of stock paths using exact log-returns (and exposes `iter_normals` / `paths_from_normals` so bumped volatility runs can reuse the same shocks).
+2. `EuropeanOption` and `AsianOption` compute 1D payoff arrays from each simulated batch.
+3. `MonteCarloPricer.price(...)` streams batches through `RunningStats` (Chan's parallel variance update) to estimate the discounted price, standard error, and 95% confidence interval without holding all paths in memory.
+4. `GreeksEngine.delta_gamma(...)` scales each simulated batch by $(S_0 \pm \epsilon) / S_0$ to compute paired central-difference estimates and standard errors for Delta and Gamma.
+5. `GreeksEngine.vega(...)` reuses the same normal draws across $\sigma \pm \Delta\sigma$ (Common Random Numbers) to compute paired central-difference Vega estimates and standard errors.
 
 ## Key Design Decisions
 
-- **Log-space simulation:** Instead of adding price changes directly ($S_{t+1} = S_t + \dots$), the simulator tracks returns in log space. This prevents stock prices from ever turning negative and keeps the math exact without step-size errors.
-- **Antithetic sampling:** For every random shock $Z$, the code also runs a path with $-Z$. Because higher shocks generally mean higher option payouts, pairing opposite paths cancels out a large portion of the random variance, giving a more accurate price with fewer runs.
+- **Log-space simulation:** Simulating log-returns keeps stock prices strictly positive and avoids Euler time-stepping error under GBM. For European options, even a single step ($M=1$) is exact in distribution; Asian options use all monitoring steps.
+- **Antithetic sampling (even path counts enforced):** For every random shock $Z$, the simulator pairs it with $-Z$. Both `n_paths` and `batch_size` must be even when `antithetic=True` so every pair is properly matched and weighted. Standard errors are computed across the $N/2$ independent pair averages.
 
 ```python
-half_paths = (n_paths + 1) // 2
-z_half = rng.standard_normal((n_steps, half_paths))
-z = np.concatenate([z_half, -z_half], axis=1)[:, :n_paths]
+half = current // 2
+z_half = rng.standard_normal((self.n_steps, half))
+z = np.concatenate([z_half, -z_half], axis=1)
 
-drift = (r - 0.5 * sigma**2) * dt
-diffusion = sigma * np.sqrt(dt) * z
-paths = s0 * np.exp(
-    np.vstack([np.zeros((1, n_paths)), np.cumsum(drift + diffusion, axis=0)])
-)
-
+drift = (self.r - 0.5 * vol**2) * self.dt
+diffusion = vol * np.sqrt(self.dt) * z
+log_paths = np.vstack([np.zeros((1, n_paths)), np.cumsum(drift + diffusion, axis=0)])
+paths = self.s0 * np.exp(log_paths)
 ```
 
-* **Reusing paths for Delta and Gamma:** Because stock prices scale proportionally with $S_0$ under GBM, a path starting at $S_0 + \epsilon$ is just the original path multiplied by $(S_0 + \epsilon) / S_0$. Scaling the existing matrix makes calculating Delta and Gamma about $3\times$ faster and stops random simulation noise from breaking the finite-difference math.
-
-
-* **Fixed random seeds for Vega:** Changing volatility $\sigma$ changes the shape of the diffusion, so new paths must be generated. By locking the random seed (Common Random Numbers), the price difference reflects only the change in volatility rather than random sampling luck.
-
-
-* **Lightweight option classes:** Payoffs are structured as simple `@dataclass(frozen=True)` classes that take in path arrays and return 1D payoff arrays.
-
-
+- **Batched simulation with online variance:** Instead of allocating one giant `(n_steps + 1, n_paths)` array for large runs, paths are generated in chunks (`batch_size=50_000` by default) and combined incrementally with Chan's parallel mean/variance update.
+- **Common Random Numbers (CRN) with uncertainty estimates:** Reusing scaled paths for Delta/Gamma and identical normal shocks for Vega substantially reduces finite-difference variance, though it does not eliminate statistical uncertainty or discretization bias. Every Greek therefore returns a `GreekEstimate(value, std_err, ci)` calculated over independent antithetic pairs.
+- **Input validation:** Constructors and simulation methods check parameter ranges (`s0 > 0`, `sigma >= 0`, `t > 0`, integer `n_steps >= 1`, `strike > 0`, valid bump bounds `0 < bump < s0` and `0 < bump < sigma`, and finite values) and raise `ValueError` on invalid inputs.
 
 ## Mathematical Formulation & Conventions
 
 | Concept / Metric | Formulation | Implementation Detail |
 | :--- | :--- | :--- |
 | **GBM Step** | $S_{t+\Delta t} = S_t \exp\left(\left(r - \frac{1}{2}\sigma^2\right)\Delta t + \sigma \sqrt{\Delta t} Z\right)$ | Vectorized log-returns via `np.cumsum(..., axis=0)` |
-| **European Payoff** | $h(S_T) = \max(\phi(S_T - K), 0)$ | Terminal slice: `np.maximum(phi * (paths[-1] - K), 0)` |
-| **Asian Payoff (Arithmetic)** | $h(\bar{S}) = \max\left(\phi\left(\frac{1}{M}\sum_{i=1}^M S_{t_i} - K\right), 0\right)$ | Path mean: `np.maximum(phi * (paths[1:].mean(axis=0) - K), 0)` |
-| **Discounted Price ($\hat{V}$)** | $\hat{V} = e^{-r T} \frac{1}{N}\sum_{n=1}^N h(S^{(n)})$ | `np.exp(-r * T) * payoffs.mean()` |
-| **Confidence Interval (95%)** | $\hat{V} \pm 1.96 \cdot \frac{\hat{\sigma}_{\text{discounted}}}{\sqrt{N}}$ | Standard error over antithetic pair averages (independent observations) |
-| **Delta ($\Delta$)** | $\frac{\hat{V}(S_0 + \epsilon) - \hat{V}(S_0 - \epsilon)}{2\epsilon}$ | Central difference reusing scaled paths: $S_t \cdot (1 \pm \epsilon / S_0)$ |
-| **Gamma ($\Gamma$)** | $\frac{\hat{V}(S_0 + \epsilon) - 2\hat{V}(S_0) + \hat{V}(S_0 - \epsilon)}{\epsilon^2}$ | Second-order central difference reusing scaled paths |
-| **Vega ($\nu$)** | $\frac{\hat{V}(\sigma + \Delta\sigma) - \hat{V}(\sigma - \Delta\sigma)}{2\Delta\sigma}$ | Central difference freezing Common Random Numbers (CRN) |
+| **European Payoff** | $h(S_T) = \max(\phi(S_T - K), 0)$ | Terminal slice: `paths[-1]` |
+| **Asian Payoff (Arithmetic)** | $h(\bar{S}) = \max\left(\phi\left(\frac{1}{M}\sum_{i=1}^M S_{t_i} - K\right), 0\right)$ | Monitoring mean: `paths[1:].mean(axis=0)` |
+| **Antithetic Pair Payoff** | $\bar{V}_j = e^{-rT}\frac{h(S^{(j,+)}) + h(S^{(j,-)})}{2}$ | Paired before computing mean and variance ($j = 1, \dots, N/2$) |
+| **Confidence Interval (95%)** | $\hat{V} \pm 1.96 \cdot \frac{\hat{\sigma}_{\text{pair}}}{\sqrt{N/2}}$ | Uses $N$ for standard MC, $N/2$ independent pairs for antithetic MC |
+| **Delta ($\Delta$)** | $\frac{\bar{V}(S_0 + \epsilon) - \bar{V}(S_0 - \epsilon)}{2\epsilon}$ | Central difference per pair using rescaled paths |
+| **Gamma ($\Gamma$)** | $\frac{\bar{V}(S_0 + \epsilon) - 2\bar{V}(S_0) + \bar{V}(S_0 - \epsilon)}{\epsilon^2}$ | Second-order central difference per pair using rescaled paths |
+| **Vega ($\nu$)** | $\frac{\bar{V}(\sigma + \Delta\sigma) - \bar{V}(\sigma - \Delta\sigma)}{2\Delta\sigma}$ | Central difference per pair sharing normal draws (CRN) |
 
 *(where $\phi = 1$ for Calls, $-1$ for Puts; $Z \sim \mathcal{N}(0, 1)$)*
 
@@ -69,19 +57,20 @@ paths = s0 * np.exp(
 
 ```text
 montecarlo_pricer/
+├── .github/workflows/
+│   └── ci.yml           # Automated pytest runs on push/PR
 ├── engine/
 │   ├── __init__.py
-│   ├── simulator.py     # Vectorized GBM paths and antithetic draws
+│   ├── simulator.py     # Validated, batched GBM path generator
 │   ├── options.py       # European & Asian payoff dataclasses
-│   ├── pricer.py        # Discounting, mean price, and standard error
-│   └── greeks.py        # Fast Delta/Gamma (rescaled) and Vega (CRN)
+│   ├── pricer.py        # RunningStats and batched Monte Carlo pricer
+│   └── greeks.py        # Delta, Gamma, Vega with SE and 95% CI
 ├── tests/
-│   ├── __init__.py
-│   └── test_pricer.py   # Pytest: BS checks, Put-Call Parity, Variance test
-├── main.py              # Runner script
+│   └── test_pricer.py   # Validation, BS regimes, Asian parity, convergence tests
+├── main.py              # Quick pricing + Greeks example
+├── benchmark.py         # Standard vs Antithetic benchmark & Greeks bump study
 ├── pyproject.toml       # Package + dependencies
 └── README.md
-
 ```
 
 ## Quickstart
@@ -91,7 +80,8 @@ montecarlo_pricer/
 ```bash
 pip install -e ".[dev]"
 python main.py
-pytest
+python benchmark.py
+pytest -v
 ```
 
 ## Sample Output
@@ -99,21 +89,70 @@ pytest
 ```text
 $ python main.py
 Pricing Parameters: S0=100.0, K=105.0, r=0.03, vol=0.2, T=1.0y
-  European Call : 7.1447  (SE: 0.0327)
-  Asian Call    : 3.1907  (SE: 0.0168)
-  Sensitivities : Delta=0.5025 | Gamma=0.02082 | Vega(1%)=0.4000
-
+  European Call : 7.1652  (SE: 0.0328)
+  Asian Call    : 3.1753  (SE: 0.0167)
+  Sensitivities : Delta=0.5028 (SE: 0.0010) | Gamma=0.01917 (SE: 0.00050) | Vega(1%)=0.4012 (SE: 0.0020)
 ```
 
-**Interpretation:** The Asian call is around 55% cheaper than the European call ($3.1907$ vs $7.1447$). Because the Asian payoff uses an average of 252 daily prices, extreme high and low price spikes get smoothed out. Less volatility means less option value, which lowers the price and also cuts the simulation standard error ($0.0168$ vs $0.0327$). Delta is near $0.50$ because the strike ($105$) is close to the forward price ($100 \cdot e^{0.03} \approx 103.05$).
+The Asian call is around 55% cheaper than the European call ($3.1753$ vs $7.1652$) because averaging 252 daily prices smooths out extreme moves, which reduces both the option value and the simulation standard error.
 
-## What I Learned
+## Numerical Validation & Benchmarks
 
-**Why simulate in log space.** If you simulate prices by adding changes directly, big negative shocks can accidentally push the stock price below zero. Simulating the logarithm of the stock price guarantees prices stay positive ($S_t > 0$) and keeps the steps mathematically accurate over any time gap.
+All numbers below come directly from running `python benchmark.py` (`S0=100, K=105, r=0.03, sigma=0.20, T=1.0, seed=42`).
 
-**Why numerical Greeks need careful handling.** If you recalculate prices with new random numbers to find Delta or Gamma, the random difference between the two runs can be larger than the bump itself. For Gamma, dividing by $\epsilon^2$ makes that random noise explode. Re-scaling the exact same simulated paths completely removes the simulation noise, making the Greeks clean and fast.
+### Standard vs. Antithetic Monte Carlo (European Call, `n_steps=252`)
 
-**Where antithetic sampling helps (and where it doesn't).** Pairing opposite random shocks works well for standard options because higher market returns reliably mean higher option payoffs. But for more complex contracts where the payoff jumps up and down unpredictably, pairing $+Z$ with $-Z$ does not reduce variance as much, meaning other methods like Control Variates are needed.
+Analytical Black-Scholes reference price: **7.1281**
 
-**How to test simulation code.** You cannot test Monte Carlo with exact number matches because every run has slight random variance. Instead, I wrote tests that verify mathematical properties: checking that the simulated European price stays inside the 99% confidence window of the Black-Scholes formula, verifying that Put-Call Parity holds, and checking that antithetic sampling actually lowers the standard error compared to regular sampling.
+| Method | Paths | Price | SE | 95% CI | Error vs. BS | Time (s) |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: |
+| Standard | 10,000 | 7.2594 | 0.1263 | [7.0118, 7.5070] | +0.1313 | 0.071 |
+| Antithetic | 10,000 | 7.3030 | 0.1043 | [7.0985, 7.5074] | +0.1749 | 0.065 |
+| Standard | 50,000 | 7.1570 | 0.0564 | [7.0465, 7.2676] | +0.0290 | 0.348 |
+| Antithetic | 50,000 | 7.2268 | 0.0464 | [7.1358, 7.3179] | +0.0988 | 0.296 |
+| Standard | 200,000 | 7.1567 | 0.0282 | [7.1015, 7.2119] | +0.0287 | 1.429 |
+| Antithetic | 200,000 | 7.1415 | 0.0231 | [7.0962, 7.1868] | +0.0134 | 1.250 |
 
+At every path count, antithetic sampling lowers the standard error by ~18% (about a $1.5\times$ variance reduction) while also running slightly faster since only half as many normal draws are generated. Standard errors shrink at the expected $O(1/\sqrt{N})$ rate.
+
+### Greeks Convergence vs. Path Count (`bump_s=1.0`, `bump_vol=0.01`)
+
+Analytical Black-Scholes references: **Delta = 0.5024**, **Gamma = 0.01995**, **Vega = 39.893**
+
+| Paths | Delta (SE, Error) | Gamma (SE, Error) | Vega (SE, Error) |
+| ---: | :--- | :--- | :--- |
+| 10,000 | 0.5024 (0.0031, -0.0000) | 0.01913 (0.00109, -0.00082) | 39.703 (0.630, -0.190) |
+| 50,000 | 0.5018 (0.0014, -0.0006) | 0.02065 (0.00051, +0.00071) | 39.944 (0.281, +0.050) |
+| 200,000 | 0.5021 (0.0007, -0.0003) | 0.01989 (0.00025, -0.00006) | 40.075 (0.141, +0.181) |
+| 500,000 | 0.5024 (0.0004, -0.0000) | 0.02007 (0.00016, +0.00012) | 39.937 (0.089, +0.043) |
+
+### Spot Bump Sensitivity Study (`n_paths=200,000`)
+
+| Spot Bump ($\epsilon$) | Delta | Delta SE | Delta Err | Gamma | Gamma SE | Gamma Err |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.05 | 0.5022 | 0.0007 | -0.0002 | 0.01964 | 0.00117 | -0.00031 |
+| 0.10 | 0.5022 | 0.0007 | -0.0002 | 0.01922 | 0.00081 | -0.00073 |
+| 0.50 | 0.5022 | 0.0007 | -0.0002 | 0.01991 | 0.00036 | -0.00003 |
+| 1.00 | 0.5021 | 0.0007 | -0.0003 | 0.01989 | 0.00025 | -0.00006 |
+| 2.00 | 0.5018 | 0.0007 | -0.0006 | 0.01993 | 0.00017 | -0.00002 |
+| 5.00 | 0.5013 | 0.0006 | -0.0011 | 0.01989 | 0.00010 | -0.00006 |
+| 10.00 | 0.4993 | 0.0005 | -0.0031 | 0.01964 | 0.00007 | -0.00031 |
+| 15.00 | 0.4961 | 0.0004 | -0.0063 | 0.01915 | 0.00006 | -0.00080 |
+
+This shows the bias-variance tradeoff for Gamma on a piecewise-linear payoff: very small bumps (`0.05–0.10`) inflate Gamma standard error because few paths cross the strike kink, while large bumps (`10.0–15.0`) introduce clear finite-difference bias well outside the confidence interval. Around $0.5\%$ to $2\%$ of $S_0$ (`0.50–2.00` here) gives stable estimates with low SE and negligible bias. For Vega, bumps from `0.001` to `0.02` all give virtually identical estimates (`40.075 ± 0.141`), with noticeable bias only appearing at larger bumps like `0.05`.
+
+## Testing & Limitations
+
+The test suite (`pytest -v`, 77 tests) runs automatically via GitHub Actions and covers:
+
+- Input validation (`ValueError` for invalid `s0`, `sigma`, `t`, `n_steps`, `n_paths`, `batch_size`, `strike`, `bump`, and odd path counts with antithetic sampling).
+- European Call and Put pricing across deep ITM, ATM, and deep OTM strikes, different volatilities, maturities, and multiple independent seeds.
+- Put-call parity for both European and discrete arithmetic Asian options, plus the `Asian Call < European Call` bound.
+- Delta, Gamma, and Vega accuracy against analytical Black-Scholes across strikes, volatilities, maturities, and seeds.
+- $O(1/\sqrt{N})$ standard-error decay, Gamma bump tradeoff checks, and `RunningStats` equivalence to NumPy.
+
+**Current limitations:**
+
+- Assumes standard Black-Scholes GBM dynamics (constant interest rate, constant volatility, no dividends or jumps).
+- Greeks use central finite differences rather than likelihood-ratio or pathwise adjoint estimators, so choosing a reasonable bump size relative to $S_0$ still matters for Gamma.
+- Only European and discrete-monitoring arithmetic Asian payoffs are implemented.
