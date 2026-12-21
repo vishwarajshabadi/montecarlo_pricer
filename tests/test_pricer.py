@@ -4,7 +4,7 @@ from scipy.stats import norm
 
 from engine.greeks import GreeksEngine
 from engine.options import AsianOption, EuropeanOption
-from engine.pricer import MonteCarloPricer
+from engine.pricer import MonteCarloPricer, RunningStats
 from engine.simulator import GBMSimulator
 
 
@@ -164,3 +164,37 @@ def test_invalid_greeks_bumps():
     for bad_bump in [0.0, -0.01, 0.2, 0.5, float("nan")]:
         with pytest.raises(ValueError):
             greeks.vega(bump=bad_bump, n_paths=100)
+
+
+def test_running_stats_matches_numpy():
+    rng = np.random.default_rng(7)
+    data = rng.normal(loc=3.5, scale=2.2, size=10_000)
+
+    stats = RunningStats()
+    for chunk in np.array_split(data, [1, 17, 500, 3211]):
+        stats.update(chunk)
+
+    mean, se, ci = stats.summary()
+    expected_mean = float(np.mean(data))
+    expected_se = float(np.std(data, ddof=1) / np.sqrt(len(data)))
+
+    assert abs(mean - expected_mean) < 1e-12
+    assert abs(se - expected_se) < 1e-12
+    assert abs(ci[0] - (expected_mean - 1.96 * expected_se)) < 1e-12
+    assert abs(ci[1] - (expected_mean + 1.96 * expected_se)) < 1e-12
+
+
+def test_batched_simulation_and_invalid_batch_size():
+    sim = GBMSimulator(s0=100.0, r=0.05, sigma=0.2, t=1.0, n_steps=50)
+    option = EuropeanOption(strike=100.0, is_call=True)
+    analytical = black_scholes_price(100.0, 100.0, 0.05, 0.2, 1.0, is_call=True)
+
+    price, se, _ = MonteCarloPricer(sim, option).price(
+        n_paths=40_000, antithetic=True, seed=42, batch_size=8_000
+    )
+    assert abs(price - analytical) < 3.0 * se
+
+    with pytest.raises(ValueError, match="batch_size"):
+        MonteCarloPricer(sim, option).price(n_paths=100, antithetic=True, batch_size=0)
+    with pytest.raises(ValueError, match="even"):
+        MonteCarloPricer(sim, option).price(n_paths=100, antithetic=True, batch_size=15)

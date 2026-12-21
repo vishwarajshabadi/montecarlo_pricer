@@ -4,6 +4,7 @@ import math
 import numpy as np
 
 from engine.options import AsianOption, EuropeanOption
+from engine.pricer import RunningStats
 from engine.simulator import GBMSimulator
 
 
@@ -19,69 +20,71 @@ def _pair_average(payoffs: np.ndarray) -> np.ndarray:
     return 0.5 * (payoffs[:half] + payoffs[half:])
 
 
-def _summarize(samples: np.ndarray) -> GreekEstimate:
-    value = float(np.mean(samples))
-    if len(samples) > 1:
-        std_err = float(np.std(samples, ddof=1) / np.sqrt(len(samples)))
-    else:
-        std_err = 0.0
-    ci = (value - 1.96 * std_err, value + 1.96 * std_err)
-    return GreekEstimate(value=value, std_err=std_err, ci=ci)
-
-
 class GreeksEngine:
     def __init__(self, base_sim: GBMSimulator, option: EuropeanOption | AsianOption):
         self.sim = base_sim
         self.option = option
 
     def delta_gamma(
-        self, bump: float = 0.5, n_paths: int = 100_000, seed: int | None = 42
+        self,
+        bump: float = 0.5,
+        n_paths: int = 100_000,
+        seed: int | None = 42,
+        batch_size: int = 50_000,
     ) -> tuple[GreekEstimate, GreekEstimate]:
         if not math.isfinite(bump) or bump <= 0 or bump >= self.sim.s0:
             raise ValueError("bump must be finite and satisfy 0 < bump < s0")
 
-        paths = self.sim.simulate(n_paths=n_paths, antithetic=True, seed=seed)
         df = np.exp(-self.sim.r * self.sim.t)
+        up_scale = (self.sim.s0 + bump) / self.sim.s0
+        down_scale = (self.sim.s0 - bump) / self.sim.s0
 
-        # Rescale existing simulated paths without re-sampling normals
-        paths_up = paths * ((self.sim.s0 + bump) / self.sim.s0)
-        paths_down = paths * ((self.sim.s0 - bump) / self.sim.s0)
+        delta_stats = RunningStats()
+        gamma_stats = RunningStats()
 
-        v_mid = _pair_average(self.option.payoff(paths)) * df
-        v_up = _pair_average(self.option.payoff(paths_up)) * df
-        v_down = _pair_average(self.option.payoff(paths_down)) * df
+        for paths in self.sim.simulate_batches(
+            n_paths=n_paths,
+            batch_size=batch_size,
+            antithetic=True,
+            seed=seed,
+        ):
+            # Rescale existing simulated paths without re-sampling normals
+            v_mid = _pair_average(self.option.payoff(paths)) * df
+            v_up = _pair_average(self.option.payoff(paths * up_scale)) * df
+            v_down = _pair_average(self.option.payoff(paths * down_scale)) * df
 
-        delta_samples = (v_up - v_down) / (2.0 * bump)
-        gamma_samples = (v_up - 2.0 * v_mid + v_down) / (bump**2)
-        return _summarize(delta_samples), _summarize(gamma_samples)
+            delta_stats.update((v_up - v_down) / (2.0 * bump))
+            gamma_stats.update((v_up - 2.0 * v_mid + v_down) / (bump**2))
+
+        return GreekEstimate(*delta_stats.summary()), GreekEstimate(
+            *gamma_stats.summary()
+        )
 
     def vega(
-        self, bump: float = 0.01, n_paths: int = 100_000, seed: int | None = 42
+        self,
+        bump: float = 0.01,
+        n_paths: int = 100_000,
+        seed: int | None = 42,
+        batch_size: int = 50_000,
     ) -> GreekEstimate:
         if not math.isfinite(bump) or bump <= 0 or bump >= self.sim.sigma:
             raise ValueError("bump must be finite and satisfy 0 < bump < sigma")
 
-        sim_up = GBMSimulator(
-            self.sim.s0,
-            self.sim.r,
-            self.sim.sigma + bump,
-            self.sim.t,
-            self.sim.n_steps,
-        )
-        sim_down = GBMSimulator(
-            self.sim.s0,
-            self.sim.r,
-            self.sim.sigma - bump,
-            self.sim.t,
-            self.sim.n_steps,
-        )
-
-        paths_up = sim_up.simulate(n_paths=n_paths, antithetic=True, seed=seed)
-        paths_down = sim_down.simulate(n_paths=n_paths, antithetic=True, seed=seed)
         df = np.exp(-self.sim.r * self.sim.t)
+        vega_stats = RunningStats()
 
-        v_up = _pair_average(self.option.payoff(paths_up)) * df
-        v_down = _pair_average(self.option.payoff(paths_down)) * df
+        for z in self.sim.iter_normals(
+            n_paths=n_paths,
+            batch_size=batch_size,
+            antithetic=True,
+            seed=seed,
+        ):
+            paths_up = self.sim.paths_from_normals(z, sigma=self.sim.sigma + bump)
+            paths_down = self.sim.paths_from_normals(z, sigma=self.sim.sigma - bump)
 
-        vega_samples = (v_up - v_down) / (2.0 * bump)
-        return _summarize(vega_samples)
+            v_up = _pair_average(self.option.payoff(paths_up)) * df
+            v_down = _pair_average(self.option.payoff(paths_down)) * df
+
+            vega_stats.update((v_up - v_down) / (2.0 * bump))
+
+        return GreekEstimate(*vega_stats.summary())
