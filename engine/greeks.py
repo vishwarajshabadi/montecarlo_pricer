@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 
 from engine.options import AsianOption, EuropeanOption
@@ -13,6 +15,9 @@ class GreeksEngine:
     def delta_gamma(
         self, bump: float = 0.5, n_paths: int = 100_000, seed: int = 42
     ) -> tuple[float, float]:
+        if not math.isfinite(bump) or bump <= 0 or bump >= self.sim.s0:
+            raise ValueError("bump must be finite and satisfy 0 < bump < s0")
+
         paths = self.sim.simulate(n_paths=n_paths, antithetic=True, seed=seed)
         df = np.exp(-self.sim.r * self.sim.t)
 
@@ -29,6 +34,9 @@ class GreeksEngine:
         return delta, gamma
 
     def vega(self, bump: float = 0.01, n_paths: int = 100_000, seed: int = 42) -> float:
+        if not math.isfinite(bump) or bump <= 0 or bump >= self.sim.sigma:
+            raise ValueError("bump must be finite and satisfy 0 < bump < sigma")
+
         sim_up = GBMSimulator(
             self.sim.s0,
             self.sim.r,

@@ -3,7 +3,7 @@ import pytest
 from scipy.stats import norm
 
 from engine.greeks import GreeksEngine
-from engine.options import EuropeanOption
+from engine.options import AsianOption, EuropeanOption
 from engine.pricer import MonteCarloPricer
 from engine.simulator import GBMSimulator
 
@@ -83,3 +83,80 @@ def test_greeks_match_black_scholes():
     assert abs(delta - bs_delta) < 0.01
     assert abs(gamma - bs_gamma) < 0.005
     assert abs(vega - bs_vega) < 1.0
+
+
+@pytest.mark.parametrize("n_paths", [1, 3, 101])
+def test_antithetic_rejects_odd_paths(n_paths):
+    sim = GBMSimulator(s0=100.0, r=0.05, sigma=0.2, t=1.0, n_steps=10)
+    option = EuropeanOption(strike=100.0, is_call=True)
+
+    with pytest.raises(ValueError, match="even"):
+        sim.simulate(n_paths=n_paths, antithetic=True, seed=42)
+    with pytest.raises(ValueError, match="even"):
+        MonteCarloPricer(sim, option).price(n_paths=n_paths, antithetic=True, seed=42)
+    with pytest.raises(ValueError, match="even"):
+        GreeksEngine(sim, option).delta_gamma(n_paths=n_paths, seed=42)
+    with pytest.raises(ValueError, match="even"):
+        GreeksEngine(sim, option).vega(n_paths=n_paths, seed=42)
+
+
+def test_standard_mc_allows_odd_paths():
+    sim = GBMSimulator(s0=100.0, r=0.05, sigma=0.2, t=1.0, n_steps=10)
+    option = EuropeanOption(strike=100.0, is_call=True)
+
+    paths = sim.simulate(n_paths=5, antithetic=False, seed=42)
+    assert paths.shape == (11, 5)
+
+    price, se, ci = MonteCarloPricer(sim, option).price(
+        n_paths=1, antithetic=False, seed=42
+    )
+    assert np.isfinite(price) and se == 0.0 and ci == (price, price)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"s0": 0.0, "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": 10},
+        {"s0": -100.0, "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": 10},
+        {"s0": float("nan"), "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": 10},
+        {"s0": 100.0, "r": float("inf"), "sigma": 0.2, "t": 1.0, "n_steps": 10},
+        {"s0": 100.0, "r": 0.05, "sigma": -0.1, "t": 1.0, "n_steps": 10},
+        {"s0": 100.0, "r": 0.05, "sigma": 0.2, "t": 0.0, "n_steps": 10},
+        {"s0": 100.0, "r": 0.05, "sigma": 0.2, "t": -1.0, "n_steps": 10},
+        {"s0": 100.0, "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": 0},
+        {"s0": 100.0, "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": -5},
+        {"s0": 100.0, "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": 10.5},
+        {"s0": 100.0, "r": 0.05, "sigma": 0.2, "t": 1.0, "n_steps": True},
+    ],
+)
+def test_invalid_simulator_parameters(kwargs):
+    with pytest.raises(ValueError):
+        GBMSimulator(**kwargs)
+
+
+@pytest.mark.parametrize("n_paths", [0, -10, 10.5, True])
+def test_invalid_n_paths(n_paths):
+    sim = GBMSimulator(s0=100.0, r=0.05, sigma=0.2, t=1.0, n_steps=10)
+    with pytest.raises(ValueError):
+        sim.simulate(n_paths=n_paths, antithetic=False)
+
+
+@pytest.mark.parametrize("strike", [0.0, -10.0, float("nan"), float("inf")])
+def test_invalid_option_strike(strike):
+    with pytest.raises(ValueError):
+        EuropeanOption(strike=strike)
+    with pytest.raises(ValueError):
+        AsianOption(strike=strike)
+
+
+def test_invalid_greeks_bumps():
+    sim = GBMSimulator(s0=100.0, r=0.05, sigma=0.2, t=1.0, n_steps=10)
+    greeks = GreeksEngine(sim, EuropeanOption(strike=100.0))
+
+    for bad_bump in [0.0, -0.5, 100.0, 150.0, float("nan")]:
+        with pytest.raises(ValueError):
+            greeks.delta_gamma(bump=bad_bump, n_paths=100)
+
+    for bad_bump in [0.0, -0.01, 0.2, 0.5, float("nan")]:
+        with pytest.raises(ValueError):
+            greeks.vega(bump=bad_bump, n_paths=100)

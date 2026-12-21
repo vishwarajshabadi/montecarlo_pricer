@@ -24,9 +24,7 @@ class MonteCarloPricer:
 
         if antithetic:
             half = len(payoffs) // 2
-            paired = (payoffs[:half] + payoffs[half : 2 * half]) / 2.0
-            if len(payoffs) % 2:
-                paired = np.append(paired, payoffs[-1])
+            paired = 0.5 * (payoffs[:half] + payoffs[half:])
             discounted = paired * discount_factor
         else:
             discounted = payoffs * discount_factor
